@@ -63,6 +63,7 @@ from duo_constants import (
     SETTING_ENTER_TO_SEND, SETTING_DIRECTOR_COLLAPSED,
     SETTING_SECTION_COLLAPSED, SETTING_WINDOW_GEOMETRY,
     SETTING_SPLITTER_STATE, SETTING_HIST_SPLITTER_STATE,
+    SETTING_DECK_ENABLED,
     HIST_TRANSCRIPT_MIN_HEIGHT, HIST_EDITOR_MIN_HEIGHT,
     PANES_MIN_HEIGHT, DIRECTOR_SCROLL_MAX_HEIGHT, CLOSE_WAIT_MS,
     HIST_EDITOR_DEFAULT_HEIGHT,
@@ -120,7 +121,8 @@ from duo_tasks import (
 from duo_text import (parse_stop_phrases, phrase_is_whole_reply,
                       phrase_matches)
 from duo_transcript import (
-    FULL_LOG_MAX_ENTRIES, FULL_LOG_TRIMMED_NOTE, TranscriptError,
+    FULL_LOG_MAX_ENTRIES, FULL_LOG_TRIMMED_NOTE,
+    SIDE_HISTORY_TRIMMED_NOTE, TranscriptError,
     append_full_log_entry, default_both_filename,
     default_conversation_filename, default_debug_filename,
     default_full_filename, default_side_filename,
@@ -137,7 +139,7 @@ from duo_workers import (_ModelLoader, _SignalObject,
 
 
 APP_NAME = "DUO"
-APP_VERSION = "0.60"
+APP_VERSION = "0.61"
 
 # P1-5 (v0.56): closing with an unsaved conversation asks first.
 # The GUI tests close windows with messages in every tearDown, so
@@ -1178,6 +1180,18 @@ def build_window(client=None, logger=None, deck_port=None):
         pane's color for a model reply, the source side's color for
         a relay/task handoff. None leaves the label default text
         color -- the user's own words."""
+        side_obj = convo.sides[side]
+        if side_obj.history_trim_pending:
+            # The history cap dropped older messages (v0.61,
+            # P1-17) but the pane still shows them: rebuild the
+            # pane from the trimmed history. The rebuild renders
+            # the message this call was about to append too (it
+            # is already in the history), so this call is done.
+            # A transient note racing a trim is dropped with the
+            # rebuild -- the trim needs 2,000 messages first.
+            side_obj.history_trim_pending = False
+            render_transcript(side)
+            return
         t = widgets[side]["transcript"]
         cursor = t.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
@@ -3354,25 +3368,89 @@ def build_window(client=None, logger=None, deck_port=None):
         except ValueError:
             return DECK_PORT
 
+    # The deck binds only this PC's LAN address (v0.61, P1-19):
+    # the phone reaches it there, and it answers on no other
+    # interface. Whether it serves at all is a remembered
+    # setting; off means the server never starts. The server
+    # object always exists (stopped when off or failed), so the
+    # dialog can switch it live and retry a failed start.
     deck_server = DeckServer(_deck_get_state, _deck_send,
-                             _deck_get_transcript, port=_deck_port())
-    if deck_server.start():
-        logger.action("phone deck serving at %s" % deck_server.url)
+                             _deck_get_transcript,
+                             host=get_lan_ip(), port=_deck_port())
+    state["deck_enabled"] = prefs.value(
+        SETTING_DECK_ENABLED, True, type=bool)
+    if state["deck_enabled"]:
+        if deck_server.start():
+            logger.action("phone deck serving at %s" % deck_server.url)
+        else:
+            logger.action("phone deck could not start (no free port)")
     else:
-        logger.action("phone deck could not start (no free port)")
-        deck_server = None
+        logger.action("phone deck is off (remembered setting)")
+
+    def _set_deck_enabled(enabled, dialog):
+        """The deck dialog's switch: remember the choice, start
+        or stop the server now, and say the result in the status
+        bar. The dialog closes; reopening it shows the new state."""
+        state["deck_enabled"] = enabled
+        prefs.setValue(SETTING_DECK_ENABLED, enabled)
+        prefs.sync()
+        if enabled:
+            if deck_server.start():
+                logger.action(
+                    "phone deck serving at %s" % deck_server.url)
+                set_status_message("Phone deck is on.")
+            else:
+                logger.action(
+                    "phone deck could not start (no free port)")
+                set_status_message(
+                    "The phone deck couldn't start -- no free port.")
+        else:
+            deck_server.stop()
+            logger.action("phone deck turned off")
+            set_status_message("Phone deck is off.")
+        dialog.close()
+
+    def _retry_deck(dialog):
+        """The deck dialog's retry: try the start again after a
+        failure (the ports may have freed up since launch)."""
+        if deck_server.start():
+            logger.action("phone deck serving at %s" % deck_server.url)
+            set_status_message("Phone deck is on.")
+        else:
+            logger.action("phone deck could not start (no free port)")
+            set_status_message(
+                "The phone deck couldn't start -- no free port.")
+        dialog.close()
 
     def show_phone_deck():
         """The QR dialog: point the phone's camera at the code and
-        the deck opens. The URL is shown as text too, and the dialog
-        says plainly that the page is open to the WiFi."""
+        the deck opens. The URL is shown as text too. The dialog
+        also carries the deck's on/off switch and a retry after a
+        failed start (v0.61, P1-19), and says plainly who can open
+        the page: only a device holding this run's link, which
+        carries a fresh private key (v0.61, P1-20)."""
         dialog = QtWidgets.QDialog(window)
         dialog.setWindowTitle("Phone deck")
         layout = QtWidgets.QVBoxLayout(dialog)
-        if deck_server is None or not deck_server.running:
+        if not state["deck_enabled"]:
+            layout.addWidget(QtWidgets.QLabel(
+                "The phone deck is off. While it is off, no page "
+                "is served and your phone can't reach DUO."))
+            on_btn = QtWidgets.QPushButton("Turn the phone deck on")
+            on_btn.clicked.connect(
+                lambda: _set_deck_enabled(True, dialog))
+            layout.addWidget(on_btn)
+        elif not deck_server.running:
             layout.addWidget(QtWidgets.QLabel(
                 "The phone deck couldn't start -- no free port. "
-                "Close DUO and try again."))
+                "Free one up and try again."))
+            retry_btn = QtWidgets.QPushButton("Try again")
+            retry_btn.clicked.connect(lambda: _retry_deck(dialog))
+            layout.addWidget(retry_btn)
+            off_btn = QtWidgets.QPushButton("Turn the phone deck off")
+            off_btn.clicked.connect(
+                lambda: _set_deck_enabled(False, dialog))
+            layout.addWidget(off_btn)
         else:
             url = deck_server.url
             pixmap = render_qr_pixmap(url)
@@ -3387,11 +3465,18 @@ def build_window(client=None, logger=None, deck_port=None):
             url_label.setAlignment(QtCore.Qt.AlignCenter)
             layout.addWidget(url_label)
             note = QtWidgets.QLabel(
-                "Point your phone's camera at the code. Anyone on your "
-                "WiFi can open this page and send messages -- it only "
-                "works on your home network.")
+                "Point your phone's camera at the code. The code "
+                "carries a private key made fresh for this run of "
+                "DUO: only a phone that scanned it, or has this "
+                "exact link, can open the deck and send messages. "
+                "Restarting DUO makes a new code and old links stop "
+                "working. It only works on your home network.")
             note.setWordWrap(True)
             layout.addWidget(note)
+            off_btn = QtWidgets.QPushButton("Turn the phone deck off")
+            off_btn.clicked.connect(
+                lambda: _set_deck_enabled(False, dialog))
+            layout.addWidget(off_btn)
         close_btn = QtWidgets.QPushButton("Close")
         close_btn.clicked.connect(dialog.close)
         layout.addWidget(close_btn)

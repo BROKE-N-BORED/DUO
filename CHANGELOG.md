@@ -4,7 +4,33 @@ Every version, newest first. v0.1–v0.17 were built on 2026-11-12;
 v0.18–v0.35 on 2026-11-13; v0.36–v0.49 on 2026-11-14; v0.50 on
 2026-11-15; v0.51–v0.52 on 2026-11-16; v0.53–v0.56 on
 2026-11-17; v0.58 on 2026-11-19; v0.59 on 2026-11-19; v0.60 on
-2026-11-19.
+2026-11-19; v0.61 on 2026-11-19.
+
+## v0.61 — 2026-11-19
+
+The phone deck gets its house in order, and long sessions get
+bounds. The deck's dialog now has an on/off switch (DUO
+remembers it between runs), the deck listens only on your home
+network address (and on this PC itself) instead of every
+network interface, and the
+dialog offers a Try again button when the deck could not
+start. The deck link now carries a private key made fresh
+each time DUO starts: only a phone that scanned this run's
+code, or has this run's link, can open the deck or send from
+it, and links from an earlier run stop working. The deck also
+stops re-sending the whole conversation every two seconds: it
+sends the newest messages with a revision marker, and a
+check-in where nothing changed gets a tiny "nothing new"
+answer. One side's history is now capped at 2,000 messages,
+the same bound the full transcript log already had: past it
+the oldest messages drop off (a summary at the head is always
+kept), the pane follows, and that side's transcript export
+says when it happened. Two small honesty fixes in the
+director sections: the Relay section now says the relay
+starts from the message in the message box, and the Tasks
+section says Run Task lights up once the task is written and
+both picks are made. And Compare mode gets its due at the
+top of the README.
 
 ## v0.60 — 2026-11-19
 

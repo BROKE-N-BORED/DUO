@@ -104,6 +104,10 @@ SETTING_SPLITTER_STATE = "window/splitter"
 # History editor (v0.38, T20): each pane's transcript/history split
 # is remembered the same way. %s is the side ("A"/"B").
 SETTING_HIST_SPLITTER_STATE = "history_splitter/%s"
+# Phone deck (v0.61, P1-19): whether the deck serves at all is
+# remembered between runs. Default on, as it always has been;
+# turning it off stops the server and keeps it off next launch.
+SETTING_DECK_ENABLED = "deck/enabled"
 # History editor floors (v0.38, T20): the divider can never crush
 # the transcript below 100 px or the editor below 60 px; the editor
 # opens at 110 px, the height it had when it was fixed.
@@ -155,7 +159,10 @@ FIRST_RUN_TICK = "\u2713"  # a checkmark, not a bullet
 # size/fit entries + its position already say what it is for),
 # and neither do the composer, the search boxes, or the pair and
 # preset name fields (their placeholders cover them).
-EXPLAIN_RELAY_ROW1 = ("Start with picks which side answers first. "
+EXPLAIN_RELAY_ROW1 = ("Start sends the message in the "
+                      "message box first, then hands each reply "
+                      "to the other side. Start with picks which "
+                      "side answers first. "
                       "Turns caps the relay. "
                       "Blind hides that the other side is an AI.")
 EXPLAIN_STOP = "A reply containing one of these stops the relay."
@@ -170,7 +177,9 @@ EXPLAIN_TASK = "Describe the work, then press Run Task."
 EXPLAIN_TASK_ROW = ("Worker picks which side does the task. "
                     "Follow-up picks what the other side does with "
                     "the result. Rounds sets how many times the work "
-                    "passes between the sides.")
+                    "passes between the sides. Run Task lights up "
+                    "when the task is written and both picks are "
+                    "made.")
 EXPLAIN_STYLE = "font-size: 11px; color: #6b6b6b;"
 
 
@@ -193,6 +202,14 @@ def first_run_guide_html(models_picked):
 # SUMMARY_KEEP_LAST entries verbatim and replaces everything older
 # with one summary entry, written by that side's own model.
 HISTORY_BUDGET_CHARS = 12000
+# Side-history bound (v0.61, P1-17): one side's message list is
+# capped at this many messages; past it, the oldest are dropped
+# (a summary entry at the head is always kept) and the export
+# says so. 2,000 mirrors the full-log cap: far above any real
+# session (a relay at its 50-turn cap adds about 100 messages
+# per side), and it bounds the RAM a marathon session can grow
+# and the history resent to the model on every turn.
+SIDE_HISTORY_MAX_MESSAGES = 2000
 SUMMARIZE_PROMPT = (
     "Summarize our conversation so far in a few short sentences, in "
     "the third person, covering the main topics and any decisions. "

@@ -89,7 +89,10 @@ def format_side_transcript(side_obj, when=None):
               % (side_obj.name, model, _saved_stamp(when)))
     if not side_obj.messages:
         return header + "\n\nNo messages yet.\n"
-    return "\n\n".join([header] + _side_blocks(side_obj)) + "\n"
+    parts = [header]
+    if side_obj.history_trimmed:
+        parts.append(SIDE_HISTORY_TRIMMED_NOTE)
+    return "\n\n".join(parts + _side_blocks(side_obj)) + "\n"
 
 
 def format_both_transcript(convo, when=None):
@@ -105,6 +108,8 @@ def format_both_transcript(convo, when=None):
         if not side_obj.messages:
             parts.append("No messages yet.")
         else:
+            if side_obj.history_trimmed:
+                parts.append(SIDE_HISTORY_TRIMMED_NOTE)
             parts.extend(_side_blocks(side_obj))
     return "\n\n".join(parts) + "\n"
 
@@ -141,6 +146,12 @@ FULL_LOG_MAX_ENTRIES = 2000
 # appears in the panes or the deck's live view.
 FULL_LOG_TRIMMED_NOTE = (
     "(Earlier messages were trimmed to keep the log bounded.)")
+
+# The same disclosure for one side's own export (v0.61, P1-17):
+# a side history past SIDE_HISTORY_MAX_MESSAGES drops its oldest
+# messages, and its transcript says so under the header.
+SIDE_HISTORY_TRIMMED_NOTE = (
+    "(Earlier messages were trimmed to keep the history bounded.)")
 
 
 def append_full_log_entry(log, entry):

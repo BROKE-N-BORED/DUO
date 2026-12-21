@@ -3,7 +3,9 @@ for Joshua's phone -- the one place a web page is wanted (he ordered
 it). A QR code in the window opens it on his phone; the page follows
 whichever model is thinking, and he can send messages from the phone
 and export the full transcript with one button. LAN-only, no
-accounts, no internet.
+accounts, no internet. The deck URL carries a per-launch key
+(v0.61, P1-20): only a phone that scanned this run's code (or has
+this run's link) can open the deck; restarting DUO makes a new key.
 
 Moved here verbatim from dual_chat.py in v0.31 (audit T19): the
 window file was 16 lines under its 4,000-line bound, and the deck
@@ -12,9 +14,11 @@ so `from dual_chat import ...` keeps working unchanged.
 """
 
 import json
+import secrets
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 from duo_model import SIDE_COLORS
 from duo_transcript import default_full_filename
@@ -40,6 +44,26 @@ DECK_PORT_ENV = "DUAL_CHAT_DECK_PORT"
 # deck handler needs it, and dual_chat.py re-exports it.
 MSG_EMPTY = "Type a message first."
 MSG_PHONE_TARGET = "Pick who to send to: A, B, or Both."
+# The answer a stale or keyless deck link gets (v0.61, P1-20):
+# plain words for the phone's owner, who fixes it by scanning
+# this run's code again.
+MSG_DECK_STALE_LINK = ("This deck link is out of date. Open the "
+                       "Phone deck in DUO and scan the code again.")
+DECK_STALE_PAGE_HTML = (
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, "
+    "initial-scale=1\"><title>DUO</title></head><body style=\""
+    "background:#1c1c1e;color:#f2f2f7;font-family:sans-serif;"
+    "padding:16px;font-size:18px\">" + MSG_DECK_STALE_LINK
+    + "</body></html>")
+
+# How much of a side the deck state carries (v0.61, P1-18): the
+# phone shows one side's messages and the other side's last 3,
+# so shipping a whole marathon history every poll was waste.
+# 200 per side covers any realistic session; the payload says
+# each side's true total, and the page notes when it is showing
+# only the newest.
+DECK_STATE_MAX_MESSAGES = 200
 
 
 def get_lan_ip():
@@ -68,15 +92,30 @@ def build_deck_state(convo, state):
     # here -- a top-level import would be circular.
     from dual_chat import APP_VERSION
     sides = {}
+    rev_parts = []
     for side in ("A", "B"):
         side_obj = convo.sides[side]
         # Copy first: the deck thread reads while the GUI thread
         # writes, so the snapshot must never see a half-appended
         # message. One list of messages, so the three can never
         # drift out of sync the way the old parallel arrays could.
+        all_messages = list(side_obj.messages)
+        # The revision (v0.61, P1-18) is computed from lengths
+        # only -- reading them is cheap even for a capped 2,000
+        # message history, unlike copying and serializing the
+        # texts. It moves when a message lands, when the history
+        # is edited (a length changes), and when the busy state
+        # below flips; a same-length edit can slip past it, and
+        # the next message heals the phone's view.
+        rev_parts.append("%d:%d:%d" % (
+            len(all_messages),
+            sum(len(m.display_text()) for m in all_messages),
+            len(all_messages[-1].display_text()) if all_messages else 0))
+        shown = all_messages[-DECK_STATE_MAX_MESSAGES:]
         messages = [{"label": msg.label, "text": msg.display_text()}
-                    for msg in list(side_obj.messages)]
-        sides[side] = {"model": side_obj.model, "messages": messages}
+                    for msg in shown]
+        sides[side] = {"model": side_obj.model, "messages": messages,
+                       "total": len(all_messages)}
     active = sorted(state.get("active") or [])
     queued = sorted(state.get("queued") or [])
     if active:
@@ -88,12 +127,16 @@ def build_deck_state(convo, state):
     else:
         active_side = None
     relay = state.get("relay")
+    relay_text = relay.status_running() if relay is not None else None
+    rev = "|".join(rev_parts + [str(active_side), str(bool(
+        state.get("busy"))), str(relay_text)])
     return {
         "sides": sides,
         "active_side": active_side,
         "busy": bool(state.get("busy")),
-        "relay": relay.status_running() if relay is not None else None,
+        "relay": relay_text,
         "version": APP_VERSION,
+        "rev": rev,
     }
 
 
@@ -131,6 +174,7 @@ body { margin: 0; padding: 12px; background: #1c1c1e; color: #f2f2f7;
 #err { color: #ff6961; min-height: 22px; margin-top: 6px; font-size: 15px; }
 #foot { margin-top: 10px; text-align: center; }
 #export { color: #0a84ff; font-size: 16px; }
+#cut { font-size: 14px; color: #a1a1a6; margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -147,11 +191,12 @@ body { margin: 0; padding: 12px; background: #1c1c1e; color: #f2f2f7;
 </div>
 <div id="err"></div>
 </div>
-<div id="foot"><a id="export" href="/transcript">Export transcript</a></div>
+<div id="foot"><a id="export" href="/transcript">Export transcript</a><div id="cut"></div></div>
 <script>
 var bigSide = "A";
 var SIDE_COLORS = {"A": "__SIDE_COLOR_A__", "B": "__SIDE_COLOR_B__"};
-var lastState = "";
+var TOKEN = "__DECK_TOKEN__";
+var lastRev = "";
 var target = "";
 function show(el, msgs) {
   while (el.firstChild) { el.removeChild(el.firstChild); }
@@ -193,11 +238,16 @@ function render(state) {
   if (stick) { bigEl.scrollTop = bigEl.scrollHeight; }
   var smallMsgs = small.messages.slice(-3);
   show(document.getElementById("small-msgs"), smallMsgs);
+  var cut = (state.sides.A.total > state.sides.A.messages.length ||
+             state.sides.B.total > state.sides.B.messages.length);
+  document.getElementById("cut").textContent = cut ?
+    "The deck shows the newest messages. The full conversation is in DUO on the PC." : "";
 }
 function poll() {
-  fetch("/state").then(function (r) { return r.json(); }).then(function (state) {
-    var raw = JSON.stringify(state);
-    if (raw !== lastState) { lastState = raw; render(state); }
+  fetch("/state?k=" + TOKEN + "&rev=" + encodeURIComponent(lastRev)).then(function (r) { return r.json(); }).then(function (state) {
+    if (state.unchanged) { return; }
+    lastRev = state.rev || "";
+    render(state);
   }).catch(function () {});
 }
 document.querySelectorAll("#targets button[data-t]").forEach(function (btn) {
@@ -216,7 +266,7 @@ document.getElementById("send").addEventListener("click", function () {
   if (!target) { err.textContent = "Pick who to send to: A, B, or Both."; return; }
   if (!box.value.trim()) { err.textContent = "Type a message first."; return; }
   err.textContent = "";
-  fetch("/send", {
+  fetch("/send?k=" + TOKEN, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text: box.value, target: target })
@@ -227,6 +277,7 @@ document.getElementById("send").addEventListener("click", function () {
     err.textContent = "Couldn't reach DUO. Try again.";
   });
 });
+document.getElementById("export").href = "/transcript?k=" + TOKEN;
 poll();
 setInterval(poll, 2000);
 </script>
@@ -277,13 +328,30 @@ class _DeckRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _allowed(self, query):
+        return self._deck.request_allowed(query, self.client_address[0])
+
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        parts = urlsplit(self.path)
+        path = parts.path
+        if not self._allowed(parts.query):
+            # A stale or keyless link (v0.61, P1-20): the page
+            # route answers in words the phone's owner can act
+            # on; the data routes answer with the same words as
+            # an error payload.
+            if path == "/":
+                self._send_text(DECK_STALE_PAGE_HTML)
+            else:
+                self._send_json({"error": MSG_DECK_STALE_LINK},
+                                status=403)
+            return
         if path == "/":
-            self._send_text(DECK_PAGE_HTML)
+            self._send_text(DECK_PAGE_HTML.replace(
+                "__DECK_TOKEN__", self._deck.token))
         elif path == "/state":
             try:
-                self._send_json(self._deck.get_state())
+                hint = parse_qs(parts.query).get("rev", [None])[0]
+                self._send_json(self._deck.state_response(hint))
             except Exception:
                 self._send_json({"error": "DUO is busy. Try again."},
                                 status=500)
@@ -300,7 +368,11 @@ class _DeckRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "not found"}, status=404)
 
     def do_POST(self):
-        path = self.path.split("?", 1)[0]
+        parts = urlsplit(self.path)
+        path = parts.path
+        if not self._allowed(parts.query):
+            self._send_json({"error": MSG_DECK_STALE_LINK}, status=403)
+            return
         if path != "/send":
             self._send_json({"error": "not found"}, status=404)
             return
@@ -351,6 +423,15 @@ class DeckServer:
         self.port = port
         self.httpd = None
         self.thread = None
+        self.loopback_httpd = None
+        # The per-launch key (v0.61, P1-20): minted fresh every
+        # time a DeckServer is built (once per DUO run), carried
+        # in the deck URL, and required from any device that is
+        # not this computer itself.
+        self.token = secrets.token_urlsafe(16)
+        # The last state revision served (v0.61, P1-18): lets an
+        # unchanged poll be answered without rebuilding the state.
+        self._cache_rev = None
 
     @property
     def running(self):
@@ -360,7 +441,32 @@ class DeckServer:
     def url(self):
         if not self.running:
             return None
-        return "http://%s:%d/" % (get_lan_ip(), self.port)
+        return "http://%s:%d/?k=%s" % (get_lan_ip(), self.port,
+                                       self.token)
+
+    def request_allowed(self, query, client_ip):
+        """The key check (v0.61, P1-20): a request from another
+        device must carry this run's key in its query string.
+        Requests from this same computer (loopback) are always
+        allowed -- the deck serves the PC's own user there too,
+        and the key's job is keeping other devices out."""
+        if client_ip in ("127.0.0.1", "::1"):
+            return True
+        given = parse_qs(query or "").get("k", [None])[0]
+        return (given is not None
+                and secrets.compare_digest(given, self.token))
+
+    def state_response(self, rev_hint=None):
+        """The /state payload (v0.61, P1-18): when the phone
+        already holds the current revision, a tiny unchanged
+        marker instead of the whole state -- an idle poll then
+        costs a query parse, not a snapshot and a serialization.
+        The revision is remembered from the last full build."""
+        if rev_hint is not None and rev_hint == self._cache_rev:
+            return {"rev": rev_hint, "unchanged": True}
+        payload = self.get_state()
+        self._cache_rev = payload.get("rev")
+        return payload
 
     def start(self):
         """Bind and serve. Tries port, port+1, ... (DECK_PORT_TRIES
@@ -382,10 +488,34 @@ class DeckServer:
             self.thread = threading.Thread(
                 target=httpd.serve_forever, daemon=True)
             self.thread.start()
+            self._start_loopback_twin()
             return True
         return False
 
+    def _start_loopback_twin(self):
+        """A non-loopback bind also serves loopback on the same
+        port (v0.61): the deck stays openable in the PC's own
+        browser, where the key check already lets this computer
+        in. Best-effort -- the LAN server is the deck; if the
+        loopback port is taken, the deck still serves."""
+        if self.host in ("127.0.0.1", "::1"):
+            return
+        try:
+            httpd = ThreadingHTTPServer(
+                ("127.0.0.1", self.port), _DeckRequestHandler)
+        except OSError:
+            return
+        httpd.daemon_threads = True
+        httpd.deck = self
+        self.loopback_httpd = httpd
+        threading.Thread(
+            target=httpd.serve_forever, daemon=True).start()
+
     def stop(self):
+        if self.loopback_httpd is not None:
+            self.loopback_httpd.shutdown()
+            self.loopback_httpd.server_close()
+            self.loopback_httpd = None
         if self.httpd is not None:
             self.httpd.shutdown()
             self.httpd.server_close()

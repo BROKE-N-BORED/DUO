@@ -36,7 +36,7 @@ from dual_chat import (  # noqa: E402
     EXPLAIN_TASK, EXPLAIN_TASK_ROW,
     FIRST_RUN_HEADER, FIRST_RUN_STEP1, FIRST_RUN_STEP2, FIRST_RUN_STEP3,
     FIRST_RUN_TICK, FULL_LOG_MAX_ENTRIES,
-    FULL_LOG_TRIMMED_NOTE,
+    FULL_LOG_TRIMMED_NOTE, SIDE_HISTORY_TRIMMED_NOTE,
     HIST_EDITOR_DEFAULT_HEIGHT, HIST_EDITOR_MIN_HEIGHT,
     HIST_TRANSCRIPT_MIN_HEIGHT,
     MAX_ATTACHMENTS,
@@ -46,7 +46,8 @@ from dual_chat import (  # noqa: E402
     MSG_PHONE_BUSY, MSG_PHONE_RELAY, MSG_PHONE_TARGET,
     MSG_UPDATE_AVAILABLE, MSG_UPDATE_DOWNLOADING, MSG_UPDATE_FAILED,
     MSG_UPDATE_LATEST, MSG_UPDATE_PENDING,
-    SETTINGS_APP, SETTINGS_ORG, SETTING_DIRECTOR_COLLAPSED,
+    SETTINGS_APP, SETTINGS_ORG, SETTING_DECK_ENABLED,
+    SETTING_DIRECTOR_COLLAPSED,
     SETTING_ENTER_TO_SEND,
     SETTING_FIRST_RUN_DONE,
     SETTING_HIST_SPLITTER_STATE,
@@ -4007,6 +4008,81 @@ class FullLogCapTests(unittest.TestCase):
         self.assertEqual(log, before)
 
 
+class SideHistoryCapTests(unittest.TestCase):
+    """The side-history cap (v0.61, P1-17): one side's messages
+    are bounded like the full log -- the oldest drop, a summary
+    head is always kept, the flags record it, and the side's
+    exports disclose it."""
+
+    def setUp(self):
+        import duo_model
+        self._model = duo_model
+        self._saved_cap = duo_model.SIDE_HISTORY_MAX_MESSAGES
+        duo_model.SIDE_HISTORY_MAX_MESSAGES = 5
+
+    def tearDown(self):
+        self._model.SIDE_HISTORY_MAX_MESSAGES = self._saved_cap
+
+    def _side(self, count):
+        side = ChatSide("A")
+        for n in range(count):
+            side.add_user("message %d" % n)
+        return side
+
+    def test_under_cap_never_trims(self):
+        side = self._side(5)
+        self.assertEqual(len(side.messages), 5)
+        self.assertFalse(side.history_trimmed)
+        self.assertFalse(side.history_trim_pending)
+
+    def test_past_cap_trims_oldest_first(self):
+        side = self._side(7)
+        self.assertEqual(
+            [m.content for m in side.messages],
+            ["message %d" % n for n in range(2, 7)])
+        self.assertTrue(side.history_trimmed)
+        self.assertTrue(side.history_trim_pending)
+
+    def test_summary_head_is_always_kept(self):
+        side = ChatSide("A")
+        side.messages.append(ChatMessage(
+            "user", "Earlier in this conversation: stuff",
+            SUMMARY_LABEL))
+        for n in range(6):
+            side.add_user("message %d" % n)
+        self.assertEqual(len(side.messages), 5)
+        self.assertEqual(side.messages[0].label, SUMMARY_LABEL)
+        self.assertEqual(side.messages[1].content, "message 2")
+
+    def test_clear_resets_the_trim_flags(self):
+        side = self._side(7)
+        self.assertTrue(side.history_trimmed)
+        side.clear()
+        self.assertFalse(side.history_trimmed)
+        self.assertFalse(side.history_trim_pending)
+
+    def test_exports_carry_the_note_only_when_trimmed(self):
+        side = self._side(7)
+        side.model = "fake-a:latest"
+        self.assertIn(SIDE_HISTORY_TRIMMED_NOTE,
+                      format_side_transcript(side))
+        convo = Conversation()
+        convo.sides["A"] = side
+        self.assertIn(SIDE_HISTORY_TRIMMED_NOTE,
+                      format_both_transcript(convo))
+        fresh = Conversation()
+        self.assertNotIn(SIDE_HISTORY_TRIMMED_NOTE,
+                         format_both_transcript(fresh))
+        self.assertNotIn(SIDE_HISTORY_TRIMMED_NOTE,
+                         format_side_transcript(fresh.sides["A"]))
+
+    def test_note_wording(self):
+        self.assertEqual(
+            SIDE_HISTORY_TRIMMED_NOTE,
+            "(Earlier messages were trimmed to keep the history "
+            "bounded.)")
+
+
 class TranscriptImportTests(unittest.TestCase):
     """Transcript import (v0.23, audit T12): parsing a saved
     single-pane transcript back into history entries."""
@@ -5292,11 +5368,11 @@ class DeckStateTests(unittest.TestCase):
         convo = Conversation()
         snap = build_deck_state(convo, self._state())
         self.assertEqual(set(snap), {"sides", "active_side", "busy",
-                                     "relay", "version"})
+                                     "relay", "version", "rev"})
         self.assertEqual(snap["sides"]["A"],
-                         {"model": None, "messages": []})
+                         {"model": None, "messages": [], "total": 0})
         self.assertEqual(snap["sides"]["B"],
-                         {"model": None, "messages": []})
+                         {"model": None, "messages": [], "total": 0})
         self.assertIsNone(snap["active_side"])
         self.assertFalse(snap["busy"])
         self.assertIsNone(snap["relay"])
@@ -5345,6 +5421,37 @@ class DeckStateTests(unittest.TestCase):
         snap = build_deck_state(convo, self._state(relay=session))
         self.assertEqual(snap["relay"], "Relay on: turn 3/10, A to B")
 
+    def test_state_caps_messages_and_reports_the_total(self):
+        # v0.61 (P1-18): the payload carries only the newest
+        # DECK_STATE_MAX_MESSAGES per side, plus the true total.
+        import duo_deck
+        convo = Conversation()
+        total = duo_deck.DECK_STATE_MAX_MESSAGES + 50
+        for n in range(total):
+            convo.sides["A"].add_user("message %d" % n)
+        snap = build_deck_state(convo, self._state())
+        side = snap["sides"]["A"]
+        self.assertEqual(side["total"], total)
+        self.assertEqual(len(side["messages"]),
+                         duo_deck.DECK_STATE_MAX_MESSAGES)
+        self.assertEqual(side["messages"][0]["text"], "message 50")
+        self.assertEqual(side["messages"][-1]["text"],
+                         "message %d" % (total - 1))
+
+    def test_rev_is_stable_until_something_changes(self):
+        # v0.61 (P1-18): the revision the phone polls against.
+        convo = Conversation()
+        convo.sides["A"].add_user("hello")
+        first = build_deck_state(convo, self._state())["rev"]
+        self.assertEqual(
+            build_deck_state(convo, self._state())["rev"], first)
+        convo.sides["A"].add_assistant("hi there")
+        self.assertNotEqual(
+            build_deck_state(convo, self._state())["rev"], first)
+        self.assertNotEqual(
+            build_deck_state(convo, self._state(busy=True))["rev"],
+            first)
+
 
 class DeckPageTests(unittest.TestCase):
     def test_page_has_chat_target_and_export(self):
@@ -5354,9 +5461,16 @@ class DeckPageTests(unittest.TestCase):
         self.assertIn('id="send"', DECK_PAGE_HTML)
         self.assertIn('href="/transcript"', DECK_PAGE_HTML)
         self.assertIn("Export transcript", DECK_PAGE_HTML)
-        self.assertIn('fetch("/state")', DECK_PAGE_HTML)
-        self.assertIn('fetch("/send"', DECK_PAGE_HTML)
+        self.assertIn('fetch("/state?k="', DECK_PAGE_HTML)
+        self.assertIn('fetch("/send?k="', DECK_PAGE_HTML)
         self.assertIn("thinking...", DECK_PAGE_HTML)
+
+    def test_page_carries_the_key_placeholder(self):
+        # v0.61 (P1-20): the server substitutes this run's key
+        # into the page it serves; the stored template keeps the
+        # placeholder.
+        self.assertIn('var TOKEN = "__DECK_TOKEN__";',
+                      DECK_PAGE_HTML)
 
     @unittest.skipUnless(shutil.which("node"), "node not installed")
     def test_served_script_passes_node_check(self):
@@ -5438,6 +5552,91 @@ class DeckServerTests(unittest.TestCase):
         state = json.loads(self._get("/state").read())
         self.assertEqual(set(state), {"sides", "active_side", "busy",
                                      "relay", "version"})
+
+    def test_url_carries_this_runs_key(self):
+        # v0.61 (P1-20): the deck URL is the key's carrier.
+        self.assertIn("?k=" + self.server.token, self.server.url)
+
+    def test_lan_bind_also_serves_loopback(self):
+        # v0.61: a LAN-bound deck keeps a loopback twin on the
+        # same port, so the PC's own browser can still reach it.
+        if get_lan_ip() == "127.0.0.1":
+            self.skipTest("no LAN address in this environment")
+        import urllib.request
+        server = DeckServer(
+            get_state=lambda: {"sides": {}, "active_side": None,
+                               "busy": False, "relay": None,
+                               "version": APP_VERSION},
+            send_message=lambda text, target: None,
+            get_transcript=lambda: "",
+            host=get_lan_ip(), port=0)
+        self.assertTrue(server.start())
+        try:
+            resp = urllib.request.urlopen(
+                "http://127.0.0.1:%d/state" % server.port, timeout=5)
+            self.assertEqual(resp.status, 200)
+        finally:
+            server.stop()
+
+    def test_request_allowed_matrix(self):
+        # v0.61 (P1-20): loopback never needs the key; any other
+        # device needs this run's exact key.
+        server = self.server
+        self.assertTrue(server.request_allowed("", "127.0.0.1"))
+        self.assertTrue(server.request_allowed("", "::1"))
+        self.assertFalse(server.request_allowed("", "192.168.1.50"))
+        self.assertFalse(
+            server.request_allowed("k=wrong", "192.168.1.50"))
+        self.assertTrue(server.request_allowed(
+            "k=" + server.token, "192.168.1.50"))
+
+    def test_state_response_skips_the_rebuild_when_rev_matches(self):
+        # v0.61 (P1-18): a poll holding the current revision is
+        # answered from the marker, without rebuilding the state.
+        calls = []
+
+        def get_state():
+            calls.append(1)
+            return {"rev": "r%d" % len(calls)}
+
+        server = DeckServer(get_state, lambda text, target: None,
+                            lambda: "", host="127.0.0.1", port=0)
+        self.assertEqual(server.state_response(), {"rev": "r1"})
+        self.assertEqual(server.state_response("r1"),
+                         {"rev": "r1", "unchanged": True})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(server.state_response("stale"),
+                         {"rev": "r2"})
+
+    def test_state_rev_round_trip_over_http(self):
+        # v0.61 (P1-18): the real handler path -- first poll gets
+        # the full state with its revision; the next poll, naming
+        # that revision, gets only the unchanged marker.
+        import urllib.parse
+        import urllib.request
+        convo = Conversation()
+        convo.sides["A"].add_user("hello")
+        deck_state = {"active": set(), "queued": set(),
+                      "relay": None, "busy": False,
+                      "summarizing": None}
+        server = DeckServer(
+            get_state=lambda: build_deck_state(convo, deck_state),
+            send_message=lambda text, target: None,
+            get_transcript=lambda: "",
+            host="127.0.0.1", port=0)
+        self.assertTrue(server.start())
+        try:
+            base = "http://127.0.0.1:%d" % server.port
+            first = json.loads(urllib.request.urlopen(
+                base + "/state", timeout=5).read())
+            self.assertIn("rev", first)
+            again = json.loads(urllib.request.urlopen(
+                base + "/state?rev=" + urllib.parse.quote(
+                    first["rev"], safe=""), timeout=5).read())
+            self.assertEqual(again, {"rev": first["rev"],
+                                     "unchanged": True})
+        finally:
+            server.stop()
 
     def test_send_validation(self):
         import urllib.request
@@ -5595,6 +5794,8 @@ class DeckGuiTests(unittest.TestCase):
         self.state = self.window._dual_chat
         self._wait_for(
             lambda: self.state["widgets"]["A"]["picker"].count() == 2)
+        # The window's deck binds the LAN address (v0.61, P1-19)
+        # plus a loopback twin on the same port: fetch the twin.
         self.base = "http://127.0.0.1:%d" % self.state["deck_server"].port
 
     def tearDown(self):
@@ -5662,12 +5863,15 @@ class DeckGuiTests(unittest.TestCase):
         self.assertTrue(server.running)
         self.assertGreater(server.port, 0)
         self.assertTrue(server.url.startswith("http://"))
-        self.assertTrue(server.url.endswith(":%d/" % server.port))
+        # v0.61 (P1-20): the URL ends with this run's key.
+        self.assertTrue(server.url.endswith(
+            ":%d/?k=%s" % (server.port, server.token)))
 
     def test_state_shape_from_the_real_window(self):
         state = self._get_json("/state")
+        # v0.61 (P1-18): the state carries a rev stamp.
         self.assertEqual(set(state), {"sides", "active_side", "busy",
-                                     "relay", "version"})
+                                     "relay", "version", "rev"})
         self.assertIsNone(state["sides"]["A"]["model"])
         self.assertEqual(state["sides"]["A"]["messages"], [])
         self.assertIsNone(state["active_side"])
@@ -5845,6 +6049,142 @@ class DeckGuiTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # v0.13: keyboard send + composer cap removed (audit T2)
 # ---------------------------------------------------------------------------
+
+@unittest.skipUnless(os.environ.get("DUAL_CHAT_GUI_TESTS") == "1",
+                     "GUI tests run with DUAL_CHAT_GUI_TESTS=1")
+class DeckSettingsGuiTests(unittest.TestCase):
+    """v0.61: the deck dialog's on/off switch and retry (P1-19),
+    and the pane following a history trim (P1-17)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+        cls.client = FakeGuiClient()
+
+    def setUp(self):
+        self.window = None
+        self.client.reset()
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        # The deck setting is remembered in the shared test
+        # profile: never leave it off for the next class.
+        from PySide6.QtCore import QSettings
+        settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        settings.setValue(SETTING_DECK_ENABLED, True)
+        settings.sync()
+        if self.window is not None:
+            dialog = getattr(self.window, "_phone_deck_dialog", None)
+            if dialog is not None:
+                dialog.close()
+            self.window.close()
+        self.app.processEvents()
+        self.tmp.cleanup()
+
+    def _wait_for(self, cond, timeout=10.0):
+        from PySide6.QtTest import QTest
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            QTest.qWait(50)
+            if cond():
+                return True
+        return cond()
+
+    def _build_window(self):
+        from dual_chat import build_window
+        self.window = build_window(self.client, logger=TEST_LOGGER,
+                                   deck_port=0)
+        self.window.show()
+        self.state = self.window._dual_chat
+        self.assertTrue(self._wait_for(
+            lambda: self.state["widgets"]["A"]["picker"].count() == 2))
+
+    def _open_dialog(self):
+        self.state["phone_btn"].click()
+        self.app.processEvents()
+        dialog = getattr(self.window, "_phone_deck_dialog", None)
+        self.assertIsNotNone(dialog)
+        self.assertTrue(dialog.isVisible())
+        return dialog
+
+    def _dialog_button(self, text):
+        from PySide6.QtWidgets import QPushButton
+        dialog = self.window._phone_deck_dialog
+        for btn in dialog.findChildren(QPushButton):
+            if btn.text() == text:
+                return btn
+        return None
+
+    def test_dialog_turns_the_deck_off_and_on(self):
+        self._build_window()
+        server = self.state["deck_server"]
+        self.assertTrue(server.running)
+        self._open_dialog()
+        off = self._dialog_button("Turn the phone deck off")
+        self.assertIsNotNone(off)
+        off.click()
+        self.app.processEvents()
+        self.assertFalse(server.running)
+        self.assertFalse(self.state["state"]["deck_enabled"])
+        self._open_dialog()
+        on = self._dialog_button("Turn the phone deck on")
+        self.assertIsNotNone(on)
+        on.click()
+        self.app.processEvents()
+        self.assertTrue(server.running)
+        self.assertTrue(self.state["state"]["deck_enabled"])
+
+    def test_deck_off_is_remembered_by_the_next_window(self):
+        self._build_window()
+        self._open_dialog()
+        self._dialog_button("Turn the phone deck off").click()
+        self.app.processEvents()
+        self.window.close()
+        self.app.processEvents()
+        self.window = None
+        self._build_window()
+        self.assertFalse(self.state["state"]["deck_enabled"])
+        self.assertFalse(self.state["deck_server"].running)
+
+    def test_dialog_retry_restarts_a_stopped_deck(self):
+        self._build_window()
+        server = self.state["deck_server"]
+        server.stop()
+        self.assertFalse(server.running)
+        self._open_dialog()
+        retry = self._dialog_button("Try again")
+        self.assertIsNotNone(retry)
+        retry.click()
+        self.app.processEvents()
+        self.assertTrue(server.running)
+
+    def test_pane_follows_a_history_trim(self):
+        import duo_model
+        saved = duo_model.SIDE_HISTORY_MAX_MESSAGES
+        duo_model.SIDE_HISTORY_MAX_MESSAGES = 4
+        try:
+            self._build_window()
+            self.state["widgets"]["A"]["picker"].setCurrentIndex(0)
+            self.app.processEvents()
+            for text in ("first", "second", "third", "fourth"):
+                self.state["composer"].setPlainText(text)
+                self.state["send_a"].click()
+                self.assertTrue(self._wait_for(
+                    lambda: self.state["state"]["busy"]),
+                    "the send of %r never started" % text)
+                self.assertTrue(self._wait_for(
+                    lambda: not self.state["state"]["busy"]),
+                    "the send of %r never finished" % text)
+            side = self.state["convo"].sides["A"]
+            self.assertEqual(len(side.messages), 4)
+            pane = self.state["widgets"]["A"][
+                "transcript"].toPlainText()
+            self.assertNotIn("first", pane)
+            self.assertIn("fourth", pane)
+        finally:
+            duo_model.SIDE_HISTORY_MAX_MESSAGES = saved
+
 
 @unittest.skipUnless(os.environ.get("DUAL_CHAT_GUI_TESTS") == "1",
                      "GUI tests run with DUAL_CHAT_GUI_TESTS=1")
@@ -13068,6 +13408,8 @@ class FieldExplanationTests(unittest.TestCase):
     def test_explanation_texts_are_the_pinned_words(self):
         self.assertEqual(
             EXPLAIN_RELAY_ROW1,
+            "Start sends the message in the message box "
+            "first, then hands each reply to the other side. "
             "Start with picks which side answers first. "
             "Turns caps the relay. "
             "Blind hides that the other side is an AI.")
@@ -13089,7 +13431,8 @@ class FieldExplanationTests(unittest.TestCase):
             "Worker picks which side does the task. "
             "Follow-up picks what the other side does with the "
             "result. Rounds sets how many times the work passes "
-            "between the sides.")
+            "between the sides. Run Task lights up when the task "
+            "is written and both picks are made.")
 
     def test_explanation_style_is_11px_grey(self):
         self.assertEqual(EXPLAIN_STYLE,

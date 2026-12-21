@@ -9,6 +9,13 @@ Or start a relay: type a seed message, press Start Relay, and the two
 models talk to each other — each reply is handed to the other model,
 one turn at a time, until the turn cap or a stop condition.
 
+**Judging your models?** That is what Compare mode is for. Send the
+same message to both panes, read the two answers side by side, and
+tap **Use this** on the better one: the picked answer is handed to
+the other side, so the conversation carries on from the winner in
+both panes. A few rounds of that teaches you more about which of
+your local models deserves which job than any benchmark chart.
+
 License: MIT (see LICENSE). Version history lives in CHANGELOG.md.
 
 Everything in one app:

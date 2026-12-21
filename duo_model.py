@@ -18,6 +18,7 @@ session logic, no Qt, and it belongs with the conversation model.
 
 from dataclasses import dataclass
 
+from duo_constants import SIDE_HISTORY_MAX_MESSAGES
 from duo_text import phrase_is_whole_reply, phrase_matches
 
 
@@ -99,6 +100,13 @@ class ChatSide:
         self.model = None
         self.messages = []  # [ChatMessage]
         self.instruction = ""
+        # Side-history bound (v0.61, P1-17): True once the cap
+        # has dropped older messages (the transcript export
+        # discloses it, like the full log's trimmed note), and a
+        # pending flag the window consumes to re-render the pane
+        # from the trimmed history.
+        self.history_trimmed = False
+        self.history_trim_pending = False
 
     def display_text(self, index):
         """What the window shows for message ``index``: the short
@@ -108,15 +116,36 @@ class ChatSide:
     def add_user(self, text, label="You", display=None, source_side=None):
         self.messages.append(
             ChatMessage("user", text, label, display, source_side))
+        self._enforce_history_cap()
         return label
 
     def add_assistant(self, text, label=None):
         label = label if label is not None else (self.model or "Assistant")
         self.messages.append(ChatMessage("assistant", text, label))
+        self._enforce_history_cap()
         return label
+
+    def _enforce_history_cap(self):
+        """Bound this side's history (v0.61, P1-17): past
+        SIDE_HISTORY_MAX_MESSAGES, drop the oldest messages. A
+        summary entry at the head is always kept -- it is the
+        record of everything older. Sets the disclosure flag and
+        the window's re-render flag; clearing and loading replace
+        the list wholesale and never come through here."""
+        over = len(self.messages) - SIDE_HISTORY_MAX_MESSAGES
+        if over <= 0:
+            return
+        start = 1 if (self.messages
+                      and self.messages[0].label == SUMMARY_LABEL) else 0
+        del self.messages[start:start + over]
+        self.history_trimmed = True
+        self.history_trim_pending = True
 
     def clear(self):
         self.messages = []
+        # The new, empty history has trimmed nothing.
+        self.history_trimmed = False
+        self.history_trim_pending = False
 
     def history_chars(self):
         """Total characters across this side's message contents."""
