@@ -16,6 +16,7 @@ so `from dual_chat import ...` keeps working unchanged.
 import json
 import secrets
 import socket
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
@@ -408,6 +409,22 @@ class _DeckRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": error})
 
 
+class _DeckHTTPServer(ThreadingHTTPServer):
+    """The deck's HTTP server, quiet about dropped phones
+    (v0.62, drive item 146): when a phone disconnects
+    mid-answer, the stock server prints a raw traceback for
+    the broken pipe. A client going away is not a server
+    error, so those are swallowed; anything else still
+    reports the stock way."""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError,
+                            ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 class DeckServer:
     """The phone deck's HTTP server: the page, the live state, phone
     sends, and the transcript download. Runs on its own thread; the
@@ -477,7 +494,7 @@ class DeckServer:
             tries = range(self.port, self.port + DECK_PORT_TRIES)
         for port in tries:
             try:
-                httpd = ThreadingHTTPServer(
+                httpd = _DeckHTTPServer(
                     (self.host, port), _DeckRequestHandler)
             except OSError:
                 continue
@@ -501,7 +518,7 @@ class DeckServer:
         if self.host in ("127.0.0.1", "::1"):
             return
         try:
-            httpd = ThreadingHTTPServer(
+            httpd = _DeckHTTPServer(
                 ("127.0.0.1", self.port), _DeckRequestHandler)
         except OSError:
             return

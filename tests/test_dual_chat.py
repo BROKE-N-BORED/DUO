@@ -5557,6 +5557,33 @@ class DeckServerTests(unittest.TestCase):
         # v0.61 (P1-20): the deck URL is the key's carrier.
         self.assertIn("?k=" + self.server.token, self.server.url)
 
+    def test_dropped_phone_is_quiet_real_errors_still_print(self):
+        # v0.62 (drive item 146): a phone disconnecting
+        # mid-answer is not a server error -- no traceback.
+        # Anything else still reports the stock way.
+        import contextlib
+        import io
+        from duo_deck import _DeckHTTPServer, _DeckRequestHandler
+        server = _DeckHTTPServer(("127.0.0.1", 0),
+                                 _DeckRequestHandler)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    raise BrokenPipeError("gone")
+                except BrokenPipeError:
+                    server.handle_error(None, ("127.0.0.1", 1))
+            self.assertEqual(err.getvalue(), "")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    raise ValueError("real")
+                except ValueError:
+                    server.handle_error(None, ("127.0.0.1", 1))
+            self.assertIn("ValueError", err.getvalue())
+        finally:
+            server.server_close()
+
     def test_lan_bind_also_serves_loopback(self):
         # v0.61: a LAN-bound deck keeps a loopback twin on the
         # same port, so the PC's own browser can still reach it.
@@ -6115,6 +6142,23 @@ class DeckSettingsGuiTests(unittest.TestCase):
             if btn.text() == text:
                 return btn
         return None
+
+    def test_phone_deck_dialog_does_not_stack(self):
+        # v0.62 (drive item 142): the deck dialog is modeless,
+        # so a second click used to stack a second live dialog.
+        # Now it raises the open one.
+        from PySide6 import QtWidgets
+        self._build_window()
+        self.state["phone_btn"].click()
+        self.app.processEvents()
+        self.state["phone_btn"].click()
+        self.app.processEvents()
+        dialogs = [w for w in self.app.topLevelWidgets()
+                   if isinstance(w, QtWidgets.QDialog)
+                   and w.isVisible()
+                   and w.windowTitle() == "Phone deck"]
+        self.assertEqual(len(dialogs), 1)
+        dialogs[0].close()
 
     def test_dialog_turns_the_deck_off_and_on(self):
         self._build_window()
@@ -10644,9 +10688,11 @@ class DriveFixesGuiTests(unittest.TestCase):
 
     def test_model_list_failure_state_details(self):
         # v0.60 (P1-25): the failure path's full state -- the
-        # loading flag clears, and both pickers fall back to the
-        # "Pick a model" placeholder rather than sitting blank
-        # or stuck on the loading text.
+        # loading flag clears, and both pickers fall back to a
+        # plain placeholder rather than sitting blank or stuck
+        # on the loading text. v0.62 (drive item 143): when the
+        # engine itself is missing, the pickers and the panes
+        # say that, where the user is already looking.
         class DownClient(FakeGuiClient):
             def list_models_with_sizes(self, timeout=5):
                 raise EngineError(MSG_FYRN_MISSING)
@@ -10657,12 +10703,40 @@ class DriveFixesGuiTests(unittest.TestCase):
             == MSG_FYRN_MISSING),
             "the failure must land before its state is checked")
         self.assertFalse(self.state["state"]["models_loading"])
+        self.assertTrue(self.state["state"]["engine_missing"])
         for side in ("A", "B"):
             picker = self.state["widgets"][side]["picker"]
             self.assertEqual(picker.count(), 0)
-            self.assertEqual(picker.placeholderText(), "Pick a model")
+            self.assertEqual(picker.placeholderText(),
+                             "Fyrn is not installed")
+            self.assertIn(
+                "Fyrn is not installed on this PC",
+                self.state["widgets"][side]["transcript"]
+                .toPlainText())
         self.assertEqual(self.state["status_label"].text(),
                          MSG_FYRN_MISSING)
+
+    def test_other_model_failures_keep_the_plain_placeholder(self):
+        # v0.62: a failure that is NOT the missing engine keeps
+        # the v0.60 state -- "Pick a model" pickers, and the
+        # panes keep the guide instead of the install text.
+        class DownClient(FakeGuiClient):
+            def list_models_with_sizes(self, timeout=5):
+                raise EngineError("engine read failed")
+
+        self._build_window(DownClient())
+        self.assertTrue(self._wait_for(
+            lambda: self.state["status_label"].text()
+            == "engine read failed"),
+            "the failure must land before its state is checked")
+        self.assertFalse(self.state["state"]["engine_missing"])
+        for side in ("A", "B"):
+            picker = self.state["widgets"][side]["picker"]
+            self.assertEqual(picker.placeholderText(), "Pick a model")
+            self.assertNotIn(
+                "Fyrn is not installed on this PC",
+                self.state["widgets"][side]["transcript"]
+                .toPlainText())
 
 
 @unittest.skipUnless(os.environ.get("DUAL_CHAT_GUI_TESTS") == "1",
@@ -10770,6 +10844,26 @@ class LayoutGuiTests(unittest.TestCase):
             self.assertGreaterEqual(btn.width(),
                                     btn.sizeHint().width(),
                                     "%r clips" % btn.text())
+
+    def test_director_scroll_cap_grows_with_window_height(self):
+        # v0.62 (drive item 141): a short window keeps the
+        # proven sections cap; a tall window gives the sections
+        # more room instead of hiding them below the fold.
+        from duo_constants import (DIRECTOR_SCROLL_MAX_HEIGHT,
+                                   DIRECTOR_SCROLL_MAX_HEIGHT_TALL)
+        self._build_window()
+        scroll = self.state["director_scroll"]
+        self.window.resize(1100, 700)
+        self.app.processEvents()
+        self.assertEqual(scroll.maximumHeight(),
+                         DIRECTOR_SCROLL_MAX_HEIGHT)
+        self.window.resize(1100, 1080)
+        self.app.processEvents()
+        self.assertGreater(scroll.maximumHeight(),
+                           DIRECTOR_SCROLL_MAX_HEIGHT)
+        self.assertLessEqual(
+            scroll.maximumHeight(),
+            DIRECTOR_SCROLL_MAX_HEIGHT_TALL)
 
     def test_director_sections_scroll_at_short_heights(self):
         # P1-8: all sections open at the 540 px minimum height --
@@ -11305,10 +11399,12 @@ class ActivityIndicatorGuiTests(unittest.TestCase):
         self.assertEqual(self._dot_color(side), color)
         self.assertEqual(self._activity_text(side), text)
         # The bottom-row status label shows the short form (v0.58,
-        # P2-51): the full words clipped in its crowded row.
+        # P2-51): the full words clipped in its crowded row. At
+        # rest it is blank (v0.62, drive item 144): the activity
+        # row already says Idle.
         self.assertEqual(
             self.state["widgets"][side]["status"].text(),
-            SIDE_STATES_SHORT[state])
+            "" if state == "idle" else SIDE_STATES_SHORT[state])
 
     def _send_to_a_and_wait(self, text, timeout=15.0):
         self.state["composer"].setPlainText(text)
@@ -13381,6 +13477,17 @@ class FirstRunGuideTests(unittest.TestCase):
         self.assertIn("2. %s" % FIRST_RUN_STEP2, html)
         self.assertIn("3. %s" % FIRST_RUN_STEP3, html)
         self.assertNotIn(FIRST_RUN_TICK, html)
+
+    def test_engine_missing_html_says_what_is_needed(self):
+        # v0.62 (drive item 143): the pane text for a missing
+        # engine names the problem and the next step, in the
+        # guide's shape.
+        from duo_constants import engine_missing_html
+        html = engine_missing_html()
+        self.assertIn("<b>Fyrn is not installed on this PC</b>",
+                      html)
+        self.assertIn("Install Fyrn", html)
+        self.assertIn("Refresh", html)
 
     def test_guide_html_ticks_step_1_when_models_picked(self):
         html = first_run_guide_html(True)

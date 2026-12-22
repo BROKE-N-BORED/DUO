@@ -4,7 +4,23 @@ Every version, newest first. v0.1–v0.17 were built on 2026-11-12;
 v0.18–v0.35 on 2026-11-13; v0.36–v0.49 on 2026-11-14; v0.50 on
 2026-11-15; v0.51–v0.52 on 2026-11-16; v0.53–v0.56 on
 2026-11-17; v0.58 on 2026-11-19; v0.59 on 2026-11-19; v0.60 on
-2026-11-19; v0.61 on 2026-11-19.
+2026-11-19; v0.61 on 2026-11-19; v0.62 on 2026-12-21.
+
+## v0.62 — 2026-12-21
+
+Fixes from a hands-on drive of v0.61. On a tall window the
+director's sections now get more room instead of hiding
+below the fold behind a scrollbar; a short screen keeps the
+fit it already had. Clicking Phone deck when its dialog is
+already open now brings that dialog forward instead of
+stacking another one next to it. When Fyrn is not installed,
+the panes and the model pickers say so where you are already
+looking, instead of the message living only in the status
+bar at the bottom. Each pane's bottom status label now stays
+blank while the side is idle (the activity row already says
+Idle) and only speaks while the side is working. And the
+phone deck no longer prints a raw error trace when a phone
+disconnects mid-answer.
 
 ## v0.61 — 2026-11-19
 

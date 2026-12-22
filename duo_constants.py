@@ -132,6 +132,13 @@ CLOSE_WAIT_MS = 5000
 # the first-run guide needs (the guide test pins it: the search
 # row must start below the guide's last line at 1100x700).
 DIRECTOR_SCROLL_MAX_HEIGHT = 130
+# The sections scroll cap grows on tall windows (v0.62, drive
+# item 141): 130 stays the value at windows up to this height
+# (the proven short-screen fit); above it the cap grows with
+# the window, up to the tall cap, so the sections stop hiding
+# below the fold when there is room to show them.
+DIRECTOR_SCROLL_TALL_WINDOW = 800
+DIRECTOR_SCROLL_MAX_HEIGHT_TALL = 320
 HIST_EDITOR_MIN_HEIGHT = 60
 HIST_EDITOR_DEFAULT_HEIGHT = 110
 # First-run guide (v0.39, redesign R5): the flag remembers that the
@@ -181,6 +188,21 @@ EXPLAIN_TASK_ROW = ("Worker picks which side does the task. "
                     "when the task is written and both picks are "
                     "made.")
 EXPLAIN_STYLE = "font-size: 11px; color: #6b6b6b;"
+
+
+ENGINE_MISSING_HEADER = "Fyrn is not installed on this PC"
+ENGINE_MISSING_BODY = ("DUO runs on Fyrn, the model engine. "
+                       "Install Fyrn, then press Refresh above "
+                       "to load your models.")
+
+
+def engine_missing_html():
+    """The pane text when the engine is missing (v0.62, drive
+    item 143): the same shape as the first-run guide, so the one
+    thing a new user must do sits where they are already
+    looking instead of only in the status bar."""
+    return "<b>%s</b><br>%s" % (ENGINE_MISSING_HEADER,
+                                ENGINE_MISSING_BODY)
 
 
 def first_run_guide_html(models_picked):

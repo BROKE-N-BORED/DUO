@@ -66,12 +66,14 @@ from duo_constants import (
     SETTING_DECK_ENABLED,
     HIST_TRANSCRIPT_MIN_HEIGHT, HIST_EDITOR_MIN_HEIGHT,
     PANES_MIN_HEIGHT, DIRECTOR_SCROLL_MAX_HEIGHT, CLOSE_WAIT_MS,
+    DIRECTOR_SCROLL_TALL_WINDOW, DIRECTOR_SCROLL_MAX_HEIGHT_TALL,
     HIST_EDITOR_DEFAULT_HEIGHT,
     SETTING_FIRST_RUN_DONE, FIRST_RUN_HEADER, FIRST_RUN_STEP1,
     FIRST_RUN_STEP2, FIRST_RUN_STEP3, FIRST_RUN_TICK,
     EXPLAIN_RELAY_ROW1, EXPLAIN_STOP, EXPLAIN_AGREE, EXPLAIN_INSTR,
     EXPLAIN_TASK,
     EXPLAIN_TASK_ROW, EXPLAIN_STYLE, first_run_guide_html,
+    engine_missing_html,
     HISTORY_BUDGET_CHARS, SUMMARIZE_PROMPT, COMPARE_PREFIX,
     MSG_TASK_EMPTY, MSG_TASK_NEEDS_WORKER, MSG_TASK_NEEDS_FOLLOW_UP,
     MSG_REVIEW_EMPTY,
@@ -139,7 +141,7 @@ from duo_workers import (_ModelLoader, _SignalObject,
 
 
 APP_NAME = "DUO"
-APP_VERSION = "0.61"
+APP_VERSION = "0.62"
 
 # P1-5 (v0.56): closing with an unsaved conversation asks first.
 # The GUI tests close windows with messages in every tearDown, so
@@ -516,7 +518,10 @@ def build_window(client=None, logger=None, deck_port=None):
         layout.addWidget(hist_split, stretch=1)
 
         bottom = QtWidgets.QHBoxLayout()
-        status = QtWidgets.QLabel("Idle")
+        # The bottom-row state label starts blank (v0.62, drive
+        # item 144): the activity row above already says Idle,
+        # and this label only speaks while the side is working.
+        status = QtWidgets.QLabel("")
         bottom.addWidget(status, stretch=1)
         use_this = QtWidgets.QPushButton("Use this")
         use_this.setEnabled(False)
@@ -551,7 +556,7 @@ def build_window(client=None, logger=None, deck_port=None):
             "hist_split": hist_split,
             "hist_up": hist_up, "hist_down": hist_down,
             "hist_delete": hist_delete,
-            "guide_shown": False,
+            "guide_shown": False, "engine_shown": False,
             "stats": stats, "session_tokens": session_tokens,
             "activity_dot": activity_dot, "activity": activity_label,
             "sparkline": sparkline,
@@ -719,6 +724,22 @@ def build_window(client=None, logger=None, deck_port=None):
     sections_layout.setSpacing(6)
     director_scroll.setWidget(sections)
     d_layout.addWidget(director_scroll, stretch=1)
+
+    def _fit_director_scroll():
+        # v0.62 (drive item 141): the sections cap follows the
+        # window height -- the proven short-screen value up to
+        # DIRECTOR_SCROLL_TALL_WINDOW, then growing with the
+        # window up to the tall cap, so on a tall screen the
+        # sections stop hiding below the fold while a short
+        # screen keeps the fit the guide was measured against.
+        height = window.height()
+        if height <= DIRECTOR_SCROLL_TALL_WINDOW:
+            cap = DIRECTOR_SCROLL_MAX_HEIGHT
+        else:
+            cap = min(DIRECTOR_SCROLL_MAX_HEIGHT_TALL,
+                      DIRECTOR_SCROLL_MAX_HEIGHT
+                      + (height - DIRECTOR_SCROLL_TALL_WINDOW) // 2)
+        director_scroll.setMaximumHeight(cap)
 
     # --- director sections (v0.37, R4) -------------------------------
     # Progressive disclosure: the director's controls live in three
@@ -1106,7 +1127,12 @@ def build_window(client=None, logger=None, deck_port=None):
              # conversation, or import). While False and both panes
              # are empty, the transcripts show the guide.
              "first_run_done": prefs.value(
-                 SETTING_FIRST_RUN_DONE, False, type=bool)}
+                 SETTING_FIRST_RUN_DONE, False, type=bool),
+             # The engine-missing state (v0.62, drive item 143):
+             # set by on_models_failed when Fyrn is not installed,
+             # cleared when a model list lands. While set, empty
+             # panes show the install-Fyrn text.
+             "engine_missing": False}
 
     # --- helpers ----------------------------------------------------------
     # Transcript formats: sender labels are bold, everything else
@@ -1344,19 +1370,31 @@ def build_window(client=None, logger=None, deck_port=None):
         real messages is never cleared here. Either way the search
         goes, as for any transcript change."""
         t = widgets[side]["transcript"]
-        if (not state["first_run_done"]
-                and not convo.sides["A"].messages
-                and not convo.sides["B"].messages):
+        both_empty = (not convo.sides["A"].messages
+                      and not convo.sides["B"].messages)
+        if state["engine_missing"] and both_empty:
+            # v0.62 (drive item 143): with no engine there are no
+            # models to pick, so the guide's step 1 cannot be
+            # followed -- the pane says what is actually needed.
+            t.clear()
+            cursor = t.textCursor()
+            cursor.insertHtml(engine_missing_html())
+            widgets[side]["engine_shown"] = True
+            widgets[side]["guide_shown"] = False
+            clear_search(side)
+        elif not state["first_run_done"] and both_empty:
             t.clear()
             cursor = t.textCursor()
             cursor.insertHtml(first_run_guide_html(
                 convo.sides["A"].model is not None
                 and convo.sides["B"].model is not None))
             widgets[side]["guide_shown"] = True
+            widgets[side]["engine_shown"] = False
             clear_search(side)
-        elif widgets[side]["guide_shown"]:
+        elif widgets[side]["guide_shown"] or widgets[side]["engine_shown"]:
             t.clear()
             widgets[side]["guide_shown"] = False
+            widgets[side]["engine_shown"] = False
             clear_search(side)
 
     def mark_first_run_done():
@@ -1675,8 +1713,11 @@ def build_window(client=None, logger=None, deck_port=None):
         widgets[side]["activity"].setText(text)
         # The bottom label shares its row with six buttons and
         # clipped the long words (v0.58, P2-51): it gets the short
-        # form, the activity row keeps the full words.
-        widgets[side]["status"].setText(SIDE_STATES_SHORT[new_state])
+        # form, the activity row keeps the full words. At rest it
+        # stays blank (v0.62, drive item 144): the activity row
+        # already says Idle, and two Idles read as a stutter.
+        widgets[side]["status"].setText(
+            "" if new_state == "idle" else SIDE_STATES_SHORT[new_state])
         if new_state == "error":
             error_timers[side].start(ERROR_STATE_HOLD_MS)
         else:
@@ -3190,7 +3231,11 @@ def build_window(client=None, logger=None, deck_port=None):
         if not alive():
             return
         state["models_loading"] = False
+        # A landed model list ends the engine-missing state
+        # (v0.62): the panes go back to the guide or the chat.
+        state["engine_missing"] = False
         for side in ("A", "B"):
+            refresh_empty_state(side)
             picker = widgets[side]["picker"]
             previous = convo.sides[side].model
             picker.blockSignals(True)
@@ -3219,13 +3264,19 @@ def build_window(client=None, logger=None, deck_port=None):
     def on_models_failed(message):
         # The engine state (v0.59): Fyrn missing or unreadable.
         # There is no button to offer -- no server to start, and
-        # installing Fyrn is Fyrn's own installer's job -- so the
-        # plain words in the status bar are the whole state.
+        # installing Fyrn is Fyrn's own installer's job. The
+        # status bar carries the plain words; since v0.62 (drive
+        # item 143) a missing engine also speaks in the panes
+        # and the pickers, where the user is already looking.
         if not alive():
             return
         state["models_loading"] = False
+        state["engine_missing"] = (message == MSG_FYRN_MISSING)
         for side in ("A", "B"):
-            widgets[side]["picker"].setPlaceholderText("Pick a model")
+            widgets[side]["picker"].setPlaceholderText(
+                "Fyrn is not installed" if state["engine_missing"]
+                else "Pick a model")
+            refresh_empty_state(side)
         set_status_message(message)
         refresh_buttons()
 
@@ -3429,6 +3480,19 @@ def build_window(client=None, logger=None, deck_port=None):
         failed start (v0.61, P1-19), and says plainly who can open
         the page: only a device holding this run's link, which
         carries a fresh private key (v0.61, P1-20)."""
+        # One deck dialog at a time (v0.62, drive item 142): the
+        # dialog is modeless, so a second click used to stack a
+        # second live dialog next to the first. Raise the open
+        # one instead.
+        existing = getattr(window, "_phone_deck_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except RuntimeError:
+                pass
         dialog = QtWidgets.QDialog(window)
         dialog.setWindowTitle("Phone deck")
         layout = QtWidgets.QVBoxLayout(dialog)
@@ -3634,6 +3698,14 @@ def build_window(client=None, logger=None, deck_port=None):
     # Closing the window stops only DUO: Fyrn the app keeps its
     # own state -- DUO only ever borrowed its engine in-process.
     _orig_close_event = window.closeEvent
+    _orig_resize_event = window.resizeEvent
+
+    def _on_resize(event):
+        _fit_director_scroll()
+        _orig_resize_event(event)
+
+    window.resizeEvent = _on_resize
+    _fit_director_scroll()
 
     def _on_close(event):
         # P1-5 (v0.56): closing loses an unsaved conversation, and
